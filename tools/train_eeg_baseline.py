@@ -28,7 +28,11 @@ from tools.train_eeg import evaluate, set_seed
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train EEG baseline (EEGNet / Shallow1D)")
-    p.add_argument("--model", required=True, choices=["eegnet", "shallow1d"])
+    p.add_argument(
+        "--model",
+        required=True,
+        choices=["eegnet", "shallow1d", "transformer", "tinytransformer", "conformer"],
+    )
     p.add_argument("--data-dir", default="external_data/eeg_adftd")
     p.add_argument("--output-dir", default="")
     p.add_argument("--epochs", type=int, default=50)
@@ -90,7 +94,14 @@ def main() -> None:
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    # Stronger regularization for attention models on tiny clinical N.
+    wd = args.weight_decay
+    lr = args.lr
+    if args.model in {"tinytransformer", "conformer"}:
+        wd = max(wd, 5e-4)
+        if args.model == "tinytransformer":
+            lr = min(lr, 2e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     ce = nn.CrossEntropyLoss()
 
