@@ -130,3 +130,8 @@
 - **Not TGRS.** Minimal trainable stack: `hnf/huygens_degradation.py`, `tools/train_huygens_degradation_diffusion.py`.
 - Forward \(h_t=\mathcal{H}(h_{t-1})+\sigma_t\varepsilon\); reverse → \(\hat x_0\). Smoke under `results/hdd/smoke/`.
 
+## 2026-11-18 — HDD pilot v1 (local only): Huygens vs Gaussian
+
+- Matched 12 ep × 20k: Gaussian lower recon MSE; Huygens heuristic denoise hurts pick F1.
+- Artifacts: `tools/eval_hdd_pilot.py`, `scripts/hdd_pilot_compare.sh`, `results/hdd/pilot_v1/`. No push required.
+
