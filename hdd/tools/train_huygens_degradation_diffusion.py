@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Train HDD v3: event+STEAD-noise denoise with weak frozen Huygens prior.
+"""Train HDD: recover event from sensor noise and/or hard physics corruptions.
 
-  python hdd/tools/train_huygens_degradation_diffusion.py --device cuda --epochs 2
+  python hdd/tools/train_huygens_degradation_diffusion.py --device cuda --epochs 2 \
+    --obs-mode hard_physics
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from hdd.huygens_degradation import (  # noqa: E402
     HuygensDegradationDiffusion,
     load_c2f_huygens_into,
 )
+from hdd.hard_physics_obs import corrupt_batch  # noqa: E402
 from hdd.sensor_noise import mix_real_noise, normalize_btc, snr_db_to_t  # noqa: E402
 from hnf.stead_picking_dataset import STEADPickingDataset  # noqa: E402
 from tools.train_stead_picking import move_batch_to_device  # noqa: E402
@@ -32,7 +34,14 @@ from tools.train_stead_picking import move_batch_to_device  # noqa: E402
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--output-dir", type=Path, default=_HDD / "outputs" / "smoke_v3")
+    p.add_argument("--output-dir", type=Path, default=_HDD / "outputs" / "smoke_v4")
+    p.add_argument(
+        "--obs-mode",
+        choices=["sensor", "hard_physics", "both"],
+        default="sensor",
+        help="sensor=STEAD noise; hard_physics=reverb/response/…; both=hard then noise",
+    )
+    p.add_argument("--hard-n-ops", type=int, default=2)
     p.add_argument("--device", default="cuda")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--batch-size", type=int, default=8)
@@ -72,22 +81,47 @@ def make_obs(batch_ev, batch_nz, args, device):
     b = s.size(0)
     snr = torch.empty(b, device=device).uniform_(args.snr_db_min, args.snr_db_max)
     p_idx = batch_ev.get("p_idx")
-    if p_idx is not None:
+    if p_idx is None:
+        p_idx = torch.full((b,), -1, device=device, dtype=torch.long)
+    else:
         p_idx = p_idx.to(device)
-    mix_mask = torch.rand(b, device=device) < float(args.mix_prob)
+    s_idx = batch_ev.get("s_idx")
+    if s_idx is None:
+        s_idx = torch.full((b,), -1, device=device, dtype=torch.long)
+    else:
+        s_idx = s_idx.to(device)
+
     y = s.clone()
-    if mix_mask.any():
-        y[mix_mask] = mix_real_noise(
-            s[mix_mask], n[mix_mask], snr[mix_mask], None if p_idx is None else p_idx[mix_mask]
+    if args.obs_mode in ("hard_physics", "both"):
+        y = corrupt_batch(
+            y,
+            p_idx,
+            s_idx,
+            noise_btc=n if args.obs_mode == "both" else None,
+            snr_db=snr if args.obs_mode == "both" else None,
+            seed=int(torch.randint(0, 2**31 - 1, (1,)).item()),
+            n_ops=int(args.hard_n_ops),
+            add_sensor_noise=args.obs_mode == "both",
         )
+        if args.obs_mode == "hard_physics" and float(args.mix_prob) > 0:
+            # optional light sensor noise on top of hard physics
+            mix_mask = torch.rand(b, device=device) < float(args.mix_prob)
+            if mix_mask.any():
+                y = y.clone()
+                y[mix_mask] = mix_real_noise(
+                    y[mix_mask], n[mix_mask], snr[mix_mask], p_idx[mix_mask]
+                )
+    else:
+        mix_mask = torch.rand(b, device=device) < float(args.mix_prob)
+        if mix_mask.any():
+            y = y.clone()
+            y[mix_mask] = mix_real_noise(
+                s[mix_mask], n[mix_mask], snr[mix_mask], p_idx[mix_mask]
+            )
+
     y = normalize_btc(y)
     if args.t_from_snr:
         t_steps = snr_db_to_t(snr, args.timesteps, args.snr_db_min, args.snr_db_max)
-        if (~mix_mask).any():
-            t_steps = t_steps.clone()
-            t_steps[~mix_mask] = torch.randint(
-                1, args.timesteps + 1, ((~mix_mask).sum().item(),), device=device
-            )
     else:
         t_steps = torch.randint(1, args.timesteps + 1, (b,), device=device)
     return s, y, t_steps
@@ -149,8 +183,8 @@ def main():
     n_all = sum(p.numel() for p in model.parameters())
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
-        f"[hdd-v3] mode={args.mode} dim={args.dim} α={args.h_mix_alpha} phys_p={args.physics_prob} "
-        f"params={n_all:,} trainable={n_tr:,} T={args.timesteps} device={device}",
+        f"[hdd] mode={args.mode} obs={args.obs_mode} dim={args.dim} α={args.h_mix_alpha} "
+        f"phys_p={args.physics_prob} params={n_all:,} trainable={n_tr:,} T={args.timesteps} device={device}",
         flush=True,
     )
 
@@ -226,7 +260,7 @@ def main():
             "args": vars(args),
             "val": val,
             "history": history,
-            "objective": "recover_event_from_stead_noise_mix_v3",
+            "objective": f"recover_event_obs_{args.obs_mode}",
             "c2f_huygens": c2f_info,
         }
         torch.save(ckpt, args.output_dir / "last.pt")
@@ -238,8 +272,9 @@ def main():
     summary = {
         "project": "huygens_degradation_diffusion",
         "paper": "HDD (new; not TGRS)",
-        "objective": "recover_event_from_stead_noise_mix_v3",
+        "objective": f"recover_event_obs_{args.obs_mode}",
         "mode": args.mode,
+        "obs_mode": args.obs_mode,
         "best": best,
         "history": history,
         "n_params": n_all,
@@ -251,9 +286,8 @@ def main():
     (args.output_dir / "SUMMARY.json").write_text(json.dumps(summary, indent=2))
     (results_dir / "SUMMARY.json").write_text(json.dumps(summary, indent=2))
     (results_dir / "README.md").write_text(
-        "# HDD smoke v3\n\n"
-        "Weak frozen residual-H + event/noise denoise.\n"
-        f"mode={args.mode} best_val_mse={best['mse']:.4f} ep={best.get('epoch')}\n"
+        f"# HDD smoke ({args.obs_mode})\n\n"
+        f"mode={args.mode} obs={args.obs_mode} best_val_mse={best['mse']:.4f} ep={best.get('epoch')}\n"
     )
     print(f"[done] best={best} → {args.output_dir}", flush=True)
 

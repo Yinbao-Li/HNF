@@ -31,5 +31,6 @@ bash hdd/scripts/hdd_pilot_compare.sh
 ## Status
 
 - pilot_v1/v2: full Markov H was too destructive; Huygens hurt picks.
-- **pilot_v3:** freeze c2f Huygens, residual mix α, short T, sensor denoise primary. `bash hdd/scripts/hdd_pilot_compare.sh`
+- **pilot_v3:** freeze c2f Huygens, residual mix α; sensor denoise — Gaussian still edged out.
+- **pilot_v4:** hard physics (reverb/response/emergent/2nd event)+noise. `bash hdd/scripts/hdd_pilot_hard_physics.sh`
 - Do **not** push to remote unless asked; TGRS `main.tex` untouched.
