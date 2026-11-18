@@ -1,6 +1,6 @@
 # Huygens physical-degradation diffusion (design sketch)
 
-Status: **new paper (HDD)** — minimal code landed (`hnf/huygens_degradation.py`, `tools/train_huygens_degradation_diffusion.py`); **not** part of TGRS.  
+Status: **new paper (HDD)** — code lives under `hdd/` (`hdd/huygens_degradation.py`, `hdd/tools/…`); **not** part of TGRS.  
 Motivation: replace Gaussian blur forward process with a **Huygens propagator** so each step is “how the wavefield evolves,” then learn the reverse for denoise / pick support.
 
 ## 1. Idea in one line

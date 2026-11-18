@@ -1,4 +1,4 @@
 # HDD smoke
 
 Minimal Huygens physical-degradation diffusion train.
-mode=huygens best_val_mse=0.6092 ep=2
+mode=gaussian best_val_mse=0.1239 ep=12
