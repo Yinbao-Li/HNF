@@ -2,17 +2,17 @@
 # -*- coding: utf-8 -*-
 """Huygens physical-degradation diffusion (new paper; not TGRS).
 
-Forward (Markov):
-  h_t = H(h_{t-1}) + σ_t ε
-with H = HuygensWaveBlock (causal wave propagation).
-
-Reverse (learned):
-  predict clean waveform x0 (or field h0) from (h_t, t).
+v3 forward (sensor denoise + optional weak physics):
+  y = s + STEAD noise
+  h = encode(y)
+  optional: h ← (1-α) h + α H(h)  for k=1..t   (frozen/pretrained H)
+  reverse(h,t) → ŝ ≈ s
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 
 import torch
 import torch.nn as nn
@@ -38,8 +38,7 @@ class WaveformToField(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # x: (B,T,C)
-        h = self.down(x.transpose(1, 2)).transpose(1, 2)  # (B,N,D)
+        h = self.down(x.transpose(1, 2)).transpose(1, 2)
         if h.size(1) != self.coarse_len:
             h = F.interpolate(h.transpose(1, 2), size=self.coarse_len, mode="linear", align_corners=False).transpose(1, 2)
         return h, torch.zeros_like(h)
@@ -58,30 +57,30 @@ class FieldToWaveform(nn.Module):
         )
 
     def forward(self, h_real: torch.Tensor, h_imag: Optional[torch.Tensor] = None) -> torch.Tensor:
-        # use real (+ imag energy as optional extra later)
         feat = h_real if h_imag is None else h_real + 0.1 * h_imag
         y = F.interpolate(feat.transpose(1, 2), size=self.fine_len, mode="linear", align_corners=False)
         return self.up(y).transpose(1, 2).contiguous()
 
 
 class HuygensDegradation(nn.Module):
-    """Stack of Huygens blocks + noise schedule for physical forward diffusion."""
+    """Stack of Huygens blocks + weak residual Markov schedule."""
 
     def __init__(
         self,
-        dim: int = 32,
-        n_blocks: int = 2,
-        timesteps: int = 8,
-        sigma_min: float = 0.01,
-        sigma_max: float = 0.35,
-        gamma: float = 0.5,
-        omega: float = 0.3,
-        wave_speed: float = 6.0,
+        dim: int = 96,
+        n_blocks: int = 1,
+        timesteps: int = 4,
+        sigma_min: float = 0.005,
+        sigma_max: float = 0.08,
+        gamma: float = 0.15,
+        omega: float = 0.1,
+        wave_speed: float = 6.25,
         local_window_sec: float = 15.0,
         principle: str = "huygens_fresnel",
         duration_sec: float = 60.0,
         coarse_len: int = 750,
-        freeze_huygens: bool = False,
+        freeze_huygens: bool = True,
+        h_mix_alpha: float = 0.25,
     ):
         super().__init__()
         self.timesteps = int(timesteps)
@@ -89,6 +88,7 @@ class HuygensDegradation(nn.Module):
         self.sigma_max = float(sigma_max)
         self.coarse_len = int(coarse_len)
         self.duration_sec = float(duration_sec)
+        self.h_mix_alpha = float(h_mix_alpha)
         self.blocks = nn.ModuleList(
             [
                 HuygensWaveBlock(
@@ -113,12 +113,10 @@ class HuygensDegradation(nn.Module):
         self.register_buffer("t_grid", t, persistent=False)
 
     def sigma(self, t: torch.Tensor) -> torch.Tensor:
-        """t in {1..T} or float in [0,1]."""
         if t.dtype in (torch.int32, torch.int64, torch.long):
-            u = t.float() / float(self.timesteps)
+            u = t.float() / float(max(self.timesteps, 1))
         else:
             u = t.float().clamp(0, 1)
-        # linear schedule in amplitude std
         return self.sigma_min + (self.sigma_max - self.sigma_min) * u
 
     def propagate_once(
@@ -135,6 +133,19 @@ class HuygensDegradation(nn.Module):
             h_real, h_imag = blk(h_real, h_imag, t, rho)
         return h_real, h_imag
 
+    def residual_step(
+        self,
+        h_real: torch.Tensor,
+        h_imag: torch.Tensor,
+        rho: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """h ← (1-α) h + α H(h)."""
+        a = self.h_mix_alpha
+        if a <= 0.0:
+            return h_real, h_imag
+        h_p_r, h_p_i = self.propagate_once(h_real, h_imag, rho)
+        return (1.0 - a) * h_real + a * h_p_r, (1.0 - a) * h_imag + a * h_p_i
+
     def forward_degrade(
         self,
         h0_real: torch.Tensor,
@@ -142,34 +153,32 @@ class HuygensDegradation(nn.Module):
         t_steps: torch.Tensor,
         rho: Optional[torch.Tensor] = None,
         generator: Optional[torch.Generator] = None,
+        apply_huygens: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Apply t_steps Markov Huygens+noise transitions from h0.
-
-        t_steps: (B,) int in 1..T
-        Returns h_t_real, h_t_imag, sigma (B,1,1)
-        """
+        """Markov residual-H (optional) + light field noise."""
         h_r, h_i = h0_real, h0_imag
         max_t = int(t_steps.max().item())
-        # For each k=1..max_t, propagate all, then add noise only to samples with t_steps>=k
         for k in range(1, max_t + 1):
-            h_r, h_i = self.propagate_once(h_r, h_i, rho)
             active = (t_steps >= k).float().view(-1, 1, 1)
+            if apply_huygens and self.h_mix_alpha > 0:
+                h_n_r, h_n_i = self.residual_step(h_r, h_i, rho)
+                h_r = torch.where(active.bool().expand_as(h_r), h_n_r, h_r)
+                h_i = torch.where(active.bool().expand_as(h_i), h_n_i, h_i)
             sig = self.sigma(torch.full((h_r.size(0),), k, device=h_r.device, dtype=torch.long)).view(-1, 1, 1)
             eps_r = torch.randn(h_r.shape, device=h_r.device, dtype=h_r.dtype, generator=generator)
             eps_i = torch.randn(h_i.shape, device=h_i.device, dtype=h_i.dtype, generator=generator)
             h_r = h_r + active * sig * eps_r
             h_i = h_i + active * sig * eps_i
-        sig_t = self.sigma(t_steps).view(-1, 1, 1)
-        return h_r, h_i, sig_t
+        return h_r, h_i, self.sigma(t_steps).view(-1, 1, 1)
 
 
 class ReverseDenoiser(nn.Module):
     """Predict clean waveform from degraded field + diffusion step."""
 
-    def __init__(self, dim: int = 32, fine_len: int = 6000, hidden: int = 64, out_ch: int = 3):
+    def __init__(self, dim: int = 96, fine_len: int = 6000, hidden: int = 128, out_ch: int = 3):
         super().__init__()
         self.fine_len = fine_len
-        self.t_emb = nn.Embedding(64, dim)  # support t up to 63
+        self.t_emb = nn.Embedding(64, dim)
         self.mix = nn.Sequential(
             nn.Linear(dim * 2 + dim, hidden),
             nn.GELU(),
@@ -185,25 +194,49 @@ class ReverseDenoiser(nn.Module):
         )
 
     def forward(self, h_r: torch.Tensor, h_i: torch.Tensor, t_steps: torch.Tensor) -> torch.Tensor:
-        # (B,N,D)
         te = self.t_emb(t_steps.clamp(0, self.t_emb.num_embeddings - 1)).unsqueeze(1).expand(-1, h_r.size(1), -1)
         h = self.mix(torch.cat([h_r, h_i, te], dim=-1))
         x = self.read(h, h_i)
         return x + self.refine(x.transpose(1, 2)).transpose(1, 2)
 
 
+def load_c2f_huygens_into(
+    degrade: HuygensDegradation,
+    c2f_ckpt: Union[str, Path],
+    max_blocks: Optional[int] = None,
+) -> dict:
+    """Load frozen shared.* HuygensWaveBlock weights from c2f picker ckpt."""
+    path = Path(c2f_ckpt)
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    sd = ck.get("state_dict") or ck.get("model") or ck
+    n = len(degrade.blocks) if max_blocks is None else min(len(degrade.blocks), max_blocks)
+    loaded = []
+    for i in range(n):
+        prefix = f"shared.{i}."
+        sub = {k[len(prefix) :]: v for k, v in sd.items() if k.startswith(prefix)}
+        if not sub:
+            break
+        missing, unexpected = degrade.blocks[i].load_state_dict(sub, strict=False)
+        loaded.append({"block": i, "n_tensors": len(sub), "missing": missing, "unexpected": unexpected})
+        for p in degrade.blocks[i].parameters():
+            p.requires_grad = False
+    return {"ckpt": str(path), "blocks_loaded": loaded}
+
+
 class HuygensDegradationDiffusion(nn.Module):
-    """Full encode → physical degrade → reverse → waveform."""
+    """Encode obs → optional weak residual-H → reverse → waveform."""
 
     def __init__(
         self,
         fine_len: int = 6000,
         coarse_len: int = 750,
-        dim: int = 32,
-        timesteps: int = 8,
-        n_huygens_blocks: int = 2,
-        freeze_huygens: bool = False,
+        dim: int = 96,
+        timesteps: int = 4,
+        n_huygens_blocks: int = 1,
+        freeze_huygens: bool = True,
         mode: str = "huygens",  # huygens | gaussian
+        h_mix_alpha: float = 0.25,
+        physics_prob: float = 0.5,
         **deg_kw,
     ):
         super().__init__()
@@ -211,39 +244,49 @@ class HuygensDegradationDiffusion(nn.Module):
             raise ValueError("mode must be huygens|gaussian")
         self.mode = mode
         self.timesteps = timesteps
+        self.physics_prob = float(physics_prob)
         self.encode = WaveformToField(fine_len, coarse_len, dim=dim)
+        deg_args = {
+            "sigma_min": 0.005,
+            "sigma_max": 0.08,
+            "gamma": 0.15,
+            "omega": 0.1,
+            "wave_speed": 6.25,
+            "local_window_sec": 15.0,
+            "principle": "huygens_fresnel",
+            "duration_sec": 60.0,
+        }
+        deg_args.update({k: v for k, v in deg_kw.items() if k in deg_args or k in {"sigma_min", "sigma_max", "gamma", "omega", "wave_speed", "local_window_sec", "principle", "duration_sec"}})
         self.degrade = HuygensDegradation(
             dim=dim,
             n_blocks=n_huygens_blocks,
             timesteps=timesteps,
             coarse_len=coarse_len,
             freeze_huygens=freeze_huygens,
-            **{k: v for k, v in deg_kw.items() if k in {
-                "sigma_min", "sigma_max", "gamma", "omega", "wave_speed",
-                "local_window_sec", "principle", "duration_sec",
-            }},
+            h_mix_alpha=h_mix_alpha if mode == "huygens" else 0.0,
+            **deg_args,
         )
-        self.reverse = ReverseDenoiser(dim=dim, fine_len=fine_len)
-        # autoencoder path for identity regularizer
+        self.reverse = ReverseDenoiser(dim=dim, fine_len=fine_len, hidden=max(128, dim))
         self.decode0 = FieldToWaveform(fine_len=fine_len, coarse_len=coarse_len, dim=dim)
 
     def encode_field(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.encode(x)
 
     def forward_degrade_waveform(
-        self, x0: torch.Tensor, t_steps: torch.Tensor
+        self,
+        x_obs: torch.Tensor,
+        t_steps: torch.Tensor,
+        apply_huygens: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        h0_r, h0_i = self.encode(x0)
-        if self.mode == "gaussian":
-            # ablation: no Huygens, only noise on field
-            u = t_steps.float() / float(self.timesteps)
+        h0_r, h0_i = self.encode(x_obs)
+        if self.mode == "gaussian" or apply_huygens is False:
+            u = t_steps.float() / float(max(self.timesteps, 1))
             sig = (self.degrade.sigma_min + (self.degrade.sigma_max - self.degrade.sigma_min) * u).view(-1, 1, 1)
-            eps_r = torch.randn_like(h0_r)
-            eps_i = torch.randn_like(h0_i)
-            h_r = h0_r + sig * eps_r
-            h_i = h0_i + sig * eps_i
+            h_r = h0_r + sig * torch.randn_like(h0_r)
+            h_i = h0_i + sig * torch.randn_like(h0_i)
             return h_r, h_i, h0_r, h0_i
-        h_r, h_i, _ = self.degrade.forward_degrade(h0_r, h0_i, t_steps)
+        use_h = True if apply_huygens is None else bool(apply_huygens)
+        h_r, h_i, _ = self.degrade.forward_degrade(h0_r, h0_i, t_steps, apply_huygens=use_h)
         return h_r, h_i, h0_r, h0_i
 
     def forward(
@@ -251,18 +294,23 @@ class HuygensDegradationDiffusion(nn.Module):
         x0: torch.Tensor,
         t_steps: Optional[torch.Tensor] = None,
         x_obs: Optional[torch.Tensor] = None,
+        apply_huygens: Optional[bool] = None,
     ) -> dict[str, torch.Tensor]:
-        """x0 = clean GT waveform; x_obs = optional noisy observation (defaults to x0).
-
-        Forward degrades from x_obs (sensor-noisy and/or physical); reverse predicts x0.
-        Identity regularizer always uses encode(x0).
-        """
+        """x0 = event GT; x_obs = sensor-noisy observation."""
         b = x0.size(0)
         device = x0.device
         if t_steps is None:
             t_steps = torch.randint(1, self.timesteps + 1, (b,), device=device)
         x_in = x0 if x_obs is None else x_obs
-        h_r, h_i, _, _ = self.forward_degrade_waveform(x_in, t_steps)
+        if apply_huygens is None:
+            if self.mode != "huygens":
+                apply_huygens = False
+            elif self.training:
+                # Stochastic weak physics; inference uses denoise_obs without H.
+                apply_huygens = bool(torch.rand((), device=device).item() < self.physics_prob)
+            else:
+                apply_huygens = False
+        h_r, h_i, _, _ = self.forward_degrade_waveform(x_in, t_steps, apply_huygens=apply_huygens)
         x_hat = self.reverse(h_r, h_i, t_steps)
         h0_r, h0_i = self.encode(x0)
         x_id = self.decode0(h0_r, h0_i)
@@ -272,27 +320,31 @@ class HuygensDegradationDiffusion(nn.Module):
             "t_steps": t_steps,
             "h_t_real": h_r,
             "h0_real": h0_r,
+            "applied_huygens": torch.tensor(float(bool(apply_huygens)), device=device),
         }
 
     def denoise_obs(
         self, x_obs: torch.Tensor, t_steps: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """Inference: reverse from observation (no extra H unless encoded path degrades)."""
+        """Inference: encode obs + light σ → reverse (no Huygens)."""
         b = x_obs.size(0)
         device = x_obs.device
         if t_steps is None:
             t_steps = torch.full((b,), max(1, self.timesteps // 2), device=device, dtype=torch.long)
         h_r, h_i = self.encode(x_obs)
-        # Light field noise so reverse sees non-zero residual scale at t (sensor path).
-        u = t_steps.float() / float(self.timesteps)
+        u = t_steps.float() / float(max(self.timesteps, 1))
         sig = (self.degrade.sigma_min + (self.degrade.sigma_max - self.degrade.sigma_min) * u).view(-1, 1, 1)
-        h_r = h_r + 0.15 * sig * torch.randn_like(h_r)
-        h_i = h_i + 0.15 * sig * torch.randn_like(h_i)
+        h_r = h_r + 0.25 * sig * torch.randn_like(h_r)
+        h_i = h_i + 0.25 * sig * torch.randn_like(h_i)
         return self.reverse(h_r, h_i, t_steps)
 
-    def reconstruction_loss(self, x0: torch.Tensor, out: dict[str, torch.Tensor], id_weight: float = 0.1) -> torch.Tensor:
+    def reconstruction_loss(
+        self,
+        x0: torch.Tensor,
+        out: dict[str, torch.Tensor],
+        id_weight: float = 0.5,
+    ) -> torch.Tensor:
         rec = F.mse_loss(out["x_hat"], x0)
-        # envelope term near energy (cheap onset-friendly)
         env0 = x0.abs().mean(-1)
         envh = out["x_hat"].abs().mean(-1)
         env = F.l1_loss(envh, env0)

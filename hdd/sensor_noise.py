@@ -57,9 +57,16 @@ def mix_real_noise(
     return s0 + n0 * scale
 
 
-def snr_db_to_t(snr_db: torch.Tensor, timesteps: int, snr_lo: float = -5.0, snr_hi: float = 15.0) -> torch.Tensor:
-    """Map SNR(dB) → discrete t in 1..T (lower SNR → larger t)."""
+def snr_db_to_t(
+    snr_db: torch.Tensor,
+    timesteps: int,
+    snr_lo: float = -5.0,
+    snr_hi: float = 15.0,
+    t_max_frac: float = 0.75,
+) -> torch.Tensor:
+    """Map SNR(dB) → discrete t in 1..ceil(T*t_max_frac) (gentler than full T)."""
     u = (snr_hi - snr_db.float()) / max(snr_hi - snr_lo, 1e-6)
     u = u.clamp(0.0, 1.0)
-    t = (u * float(timesteps)).ceil().long().clamp(1, timesteps)
+    t_hi = max(1, int(round(float(timesteps) * float(t_max_frac))))
+    t = (u * float(t_hi)).ceil().long().clamp(1, t_hi)
     return t

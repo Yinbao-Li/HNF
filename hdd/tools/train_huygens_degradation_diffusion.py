@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Train HDD: recover STEAD event s from y = s + real noise (+ physical degrade).
+"""Train HDD v3: event+STEAD-noise denoise with weak frozen Huygens prior.
 
-  python hdd/tools/train_huygens_degradation_diffusion.py --device cuda --epochs 2 \
-    --samples-per-epoch 8000 --output-dir hdd/outputs/smoke
+  python hdd/tools/train_huygens_degradation_diffusion.py --device cuda --epochs 2
 """
 
 from __future__ import annotations
@@ -22,7 +21,10 @@ _HDD = Path(__file__).resolve().parents[1]
 _REPO = _HDD.parent
 sys.path.insert(0, str(_REPO))
 
-from hdd.huygens_degradation import HuygensDegradationDiffusion  # noqa: E402
+from hdd.huygens_degradation import (  # noqa: E402
+    HuygensDegradationDiffusion,
+    load_c2f_huygens_into,
+)
 from hdd.sensor_noise import mix_real_noise, normalize_btc, snr_db_to_t  # noqa: E402
 from hnf.stead_picking_dataset import STEADPickingDataset  # noqa: E402
 from tools.train_stead_picking import move_batch_to_device  # noqa: E402
@@ -30,7 +32,7 @@ from tools.train_stead_picking import move_batch_to_device  # noqa: E402
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--output-dir", type=Path, default=_HDD / "outputs" / "smoke")
+    p.add_argument("--output-dir", type=Path, default=_HDD / "outputs" / "smoke_v3")
     p.add_argument("--device", default="cuda")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--batch-size", type=int, default=8)
@@ -39,32 +41,32 @@ def parse_args():
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--timesteps", type=int, default=4)
-    p.add_argument("--dim", type=int, default=32)
+    p.add_argument("--dim", type=int, default=96)
     p.add_argument("--mode", choices=["huygens", "gaussian"], default="huygens")
-    p.add_argument("--freeze-huygens", action="store_true", default=False)
+    p.add_argument("--freeze-huygens", action="store_true", default=True)
+    p.add_argument("--no-freeze-huygens", action="store_false", dest="freeze_huygens")
+    p.add_argument("--n-huygens-blocks", type=int, default=1)
+    p.add_argument("--h-mix-alpha", type=float, default=0.25)
+    p.add_argument("--physics-prob", type=float, default=0.5)
+    p.add_argument("--id-weight", type=float, default=0.5)
+    p.add_argument(
+        "--init-c2f-huygens",
+        type=Path,
+        default=_REPO / "outputs/stead_c2f_imp_RSP/last.pt",
+    )
+    p.add_argument("--no-init-c2f", action="store_true")
     p.add_argument("--max-train-events", type=int, default=20000)
     p.add_argument("--max-train-noise", type=int, default=10000)
     p.add_argument("--max-val", type=int, default=1000)
     p.add_argument("--snr-db-min", type=float, default=-5.0)
     p.add_argument("--snr-db-max", type=float, default=15.0)
-    p.add_argument(
-        "--t-from-snr",
-        action="store_true",
-        default=True,
-        help="Map mix SNR → discrete t (lower SNR → larger t)",
-    )
+    p.add_argument("--t-from-snr", action="store_true", default=True)
     p.add_argument("--no-t-from-snr", action="store_false", dest="t_from_snr")
-    p.add_argument(
-        "--mix-prob",
-        type=float,
-        default=1.0,
-        help="Prob of mixing STEAD noise onto event (else obs=s, still physical degrade)",
-    )
+    p.add_argument("--mix-prob", type=float, default=1.0)
     return p.parse_args()
 
 
 def make_obs(batch_ev, batch_nz, args, device):
-    """Return (s, y, t_steps) with s=GT event, y=observation."""
     s = normalize_btc(batch_ev["x"])
     n = normalize_btc(batch_nz["x"])
     b = s.size(0)
@@ -75,12 +77,12 @@ def make_obs(batch_ev, batch_nz, args, device):
     mix_mask = torch.rand(b, device=device) < float(args.mix_prob)
     y = s.clone()
     if mix_mask.any():
-        y_m = mix_real_noise(s[mix_mask], n[mix_mask], snr[mix_mask], None if p_idx is None else p_idx[mix_mask])
-        y[mix_mask] = y_m
+        y[mix_mask] = mix_real_noise(
+            s[mix_mask], n[mix_mask], snr[mix_mask], None if p_idx is None else p_idx[mix_mask]
+        )
     y = normalize_btc(y)
     if args.t_from_snr:
         t_steps = snr_db_to_t(snr, args.timesteps, args.snr_db_min, args.snr_db_max)
-        # unmixed: random t (physical-only path)
         if (~mix_mask).any():
             t_steps = t_steps.clone()
             t_steps[~mix_mask] = torch.randint(
@@ -93,7 +95,6 @@ def make_obs(batch_ev, batch_nz, args, device):
 
 @torch.no_grad()
 def eval_denoise(model, ev_loader, nz_loader, device, args):
-    """MSE of x_hat vs event GT under mixed STEAD noise (+ degrade)."""
     model.eval()
     tot, n = 0.0, 0
     nz_iter = iter(nz_loader)
@@ -106,7 +107,8 @@ def eval_denoise(model, ev_loader, nz_loader, device, args):
         batch_ev = move_batch_to_device(batch_ev, device)
         batch_nz = move_batch_to_device(batch_nz, device)
         s, y, t_steps = make_obs(batch_ev, batch_nz, args, device)
-        out = model(s, t_steps=t_steps, x_obs=y)
+        # Match inference: no Huygens on eval MSE.
+        out = model(s, t_steps=t_steps, x_obs=y, apply_huygens=False)
         mse = torch.mean((out["x_hat"] - s) ** 2).item()
         tot += mse * s.size(0)
         n += s.size(0)
@@ -129,77 +131,62 @@ def main():
         dim=args.dim,
         mode=args.mode,
         freeze_huygens=args.freeze_huygens,
-        n_huygens_blocks=2,
+        n_huygens_blocks=args.n_huygens_blocks,
+        h_mix_alpha=args.h_mix_alpha if args.mode == "huygens" else 0.0,
+        physics_prob=args.physics_prob if args.mode == "huygens" else 0.0,
     ).to(device)
+
+    c2f_info = None
+    if args.mode == "huygens" and not args.no_init_c2f and args.init_c2f_huygens is not None:
+        if args.dim != 96:
+            print(f"[warn] c2f Huygens is dim=96; got dim={args.dim} — skip load", flush=True)
+        elif Path(args.init_c2f_huygens).is_file():
+            c2f_info = load_c2f_huygens_into(model.degrade, args.init_c2f_huygens)
+            print(f"[hdd] loaded c2f Huygens: {c2f_info}", flush=True)
+        else:
+            print(f"[warn] missing c2f ckpt {args.init_c2f_huygens}", flush=True)
+
     n_all = sum(p.numel() for p in model.parameters())
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
-        f"[hdd] mode={args.mode} denoise_pair=1 params={n_all:,} trainable={n_tr:,} "
-        f"T={args.timesteps} snr=[{args.snr_db_min},{args.snr_db_max}] device={device}",
+        f"[hdd-v3] mode={args.mode} dim={args.dim} α={args.h_mix_alpha} phys_p={args.physics_prob} "
+        f"params={n_all:,} trainable={n_tr:,} T={args.timesteps} device={device}",
         flush=True,
     )
 
-    # GT = events only (no dataset-side real-noise aug). Noise pool separate.
     train_ev = STEADPickingDataset(
-        "train",
-        seq_len=6000,
-        max_event_traces=args.max_train_events,
-        max_noise_traces=0,
-        seed=args.seed,
-        augment=False,
-        load_geometry=False,
+        "train", seq_len=6000, max_event_traces=args.max_train_events, max_noise_traces=0,
+        seed=args.seed, augment=False, load_geometry=False,
     )
     train_nz = STEADPickingDataset(
-        "train",
-        seq_len=6000,
-        max_event_traces=0,
-        max_noise_traces=args.max_train_noise,
-        seed=args.seed + 1,
-        augment=False,
-        load_geometry=False,
+        "train", seq_len=6000, max_event_traces=0, max_noise_traces=args.max_train_noise,
+        seed=args.seed + 1, augment=False, load_geometry=False,
     )
     val_ev = STEADPickingDataset(
-        "val",
-        seq_len=6000,
-        max_event_traces=max(args.max_val // 2, 1),
-        max_noise_traces=0,
-        seed=args.seed,
-        augment=False,
-        load_geometry=False,
+        "val", seq_len=6000, max_event_traces=max(args.max_val // 2, 1), max_noise_traces=0,
+        seed=args.seed, augment=False, load_geometry=False,
     )
     val_nz = STEADPickingDataset(
-        "val",
-        seq_len=6000,
-        max_event_traces=0,
-        max_noise_traces=max(args.max_val // 2, 1),
-        seed=args.seed + 1,
-        augment=False,
-        load_geometry=False,
+        "val", seq_len=6000, max_event_traces=0, max_noise_traces=max(args.max_val // 2, 1),
+        seed=args.seed + 1, augment=False, load_geometry=False,
     )
     if len(train_ev) == 0 or len(train_nz) == 0:
         raise RuntimeError(f"empty pools: events={len(train_ev)} noise={len(train_nz)}")
 
     pin = device.type == "cuda"
     train_ev_loader = DataLoader(
-        train_ev,
-        batch_size=args.batch_size,
+        train_ev, batch_size=args.batch_size,
         sampler=RandomSampler(train_ev, replacement=True, num_samples=args.samples_per_epoch),
-        num_workers=args.num_workers,
-        pin_memory=pin,
-        drop_last=True,
+        num_workers=args.num_workers, pin_memory=pin, drop_last=True,
     )
     train_nz_loader = DataLoader(
-        train_nz,
-        batch_size=args.batch_size,
+        train_nz, batch_size=args.batch_size,
         sampler=RandomSampler(train_nz, replacement=True, num_samples=args.samples_per_epoch),
-        num_workers=args.num_workers,
-        pin_memory=pin,
-        drop_last=True,
+        num_workers=args.num_workers, pin_memory=pin, drop_last=True,
     )
     val_ev_loader = DataLoader(val_ev, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     val_nz_loader = DataLoader(
-        val_nz,
-        batch_size=args.batch_size,
+        val_nz, batch_size=args.batch_size,
         sampler=RandomSampler(val_nz, replacement=True, num_samples=max(len(val_ev), args.batch_size)),
         num_workers=args.num_workers,
     )
@@ -220,7 +207,7 @@ def main():
             s, y, t_steps = make_obs(batch_ev, batch_nz, args, device)
             opt.zero_grad(set_to_none=True)
             out = model(s, t_steps=t_steps, x_obs=y)
-            loss = model.reconstruction_loss(s, out)
+            loss = model.reconstruction_loss(s, out, id_weight=args.id_weight)
             if not torch.isfinite(loss):
                 continue
             loss.backward()
@@ -232,17 +219,15 @@ def main():
         val = eval_denoise(model, val_ev_loader, val_nz_loader, device, args)
         row = {"epoch": ep, "train_loss": tr_loss, "val_mse": val["mse"], "sec": time.time() - t0}
         history.append(row)
-        print(
-            f"ep{ep:02d} loss={tr_loss:.4f} val_mse={val['mse']:.4f} ({row['sec']:.0f}s)",
-            flush=True,
-        )
+        print(f"ep{ep:02d} loss={tr_loss:.4f} val_mse={val['mse']:.4f} ({row['sec']:.0f}s)", flush=True)
         ckpt = {
             "epoch": ep,
             "state_dict": model.state_dict(),
             "args": vars(args),
             "val": val,
             "history": history,
-            "objective": "recover_event_from_stead_noise_mix",
+            "objective": "recover_event_from_stead_noise_mix_v3",
+            "c2f_huygens": c2f_info,
         }
         torch.save(ckpt, args.output_dir / "last.pt")
         if val["mse"] < best["mse"]:
@@ -253,22 +238,24 @@ def main():
     summary = {
         "project": "huygens_degradation_diffusion",
         "paper": "HDD (new; not TGRS)",
-        "objective": "recover_event_from_stead_noise_mix",
+        "objective": "recover_event_from_stead_noise_mix_v3",
         "mode": args.mode,
         "best": best,
         "history": history,
         "n_params": n_all,
         "n_trainable": n_tr,
-        "snr_db": [args.snr_db_min, args.snr_db_max],
+        "c2f_huygens": c2f_info,
+        "h_mix_alpha": args.h_mix_alpha,
+        "physics_prob": args.physics_prob,
     }
     (args.output_dir / "SUMMARY.json").write_text(json.dumps(summary, indent=2))
     (results_dir / "SUMMARY.json").write_text(json.dumps(summary, indent=2))
     (results_dir / "README.md").write_text(
-        "# HDD smoke (event+noise denoise)\n\n"
-        "GT = STEAD event; obs = event + STEAD noise (+ physical degrade).\n"
+        "# HDD smoke v3\n\n"
+        "Weak frozen residual-H + event/noise denoise.\n"
         f"mode={args.mode} best_val_mse={best['mse']:.4f} ep={best.get('epoch')}\n"
     )
-    print(f"[done] best={best} → {args.output_dir} / {results_dir}", flush=True)
+    print(f"[done] best={best} → {args.output_dir}", flush=True)
 
 
 if __name__ == "__main__":

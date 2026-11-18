@@ -1,4 +1,4 @@
-# HDD smoke (event+noise denoise)
+# HDD smoke v3
 
-GT = STEAD event; obs = event + STEAD noise (+ physical degrade).
-mode=huygens best_val_mse=1.0065 ep=1
+Weak frozen residual-H + event/noise denoise.
+mode=gaussian best_val_mse=0.7895 ep=1

@@ -5,7 +5,7 @@
   python hdd/tools/eval_hdd_pilot.py \
     --huygens hdd/outputs/huygens_pilot/best.pt \
     --gaussian hdd/outputs/gaussian_pilot/best.pt \
-    --output-dir hdd/results/pilot_v2
+    --output-dir hdd/results/pilot_v3
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def parse_args():
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--snr-db-min", type=float, default=-5.0)
     p.add_argument("--snr-db-max", type=float, default=15.0)
-    p.add_argument("--output-dir", type=Path, default=_HDD / "results" / "pilot_v2")
+    p.add_argument("--output-dir", type=Path, default=_HDD / "results" / "pilot_v3")
     return p.parse_args()
 
 
@@ -56,12 +56,15 @@ def build_from_ckpt(path: Path, device: torch.device) -> HuygensDegradationDiffu
     a = ck.get("args", {})
     if not isinstance(a, dict):
         a = vars(a) if hasattr(a, "__dict__") else {}
+    mode = str(a.get("mode", "huygens"))
     model = HuygensDegradationDiffusion(
-        timesteps=int(a.get("timesteps", 8)),
-        dim=int(a.get("dim", 32)),
-        mode=str(a.get("mode", "huygens")),
-        freeze_huygens=bool(a.get("freeze_huygens", False)),
-        n_huygens_blocks=2,
+        timesteps=int(a.get("timesteps", 4)),
+        dim=int(a.get("dim", 96)),
+        mode=mode,
+        freeze_huygens=bool(a.get("freeze_huygens", True)),
+        n_huygens_blocks=int(a.get("n_huygens_blocks", 1)),
+        h_mix_alpha=float(a.get("h_mix_alpha", 0.25 if mode == "huygens" else 0.0)),
+        physics_prob=float(a.get("physics_prob", 0.5 if mode == "huygens" else 0.0)),
     ).to(device)
     model.load_state_dict(ck["state_dict"], strict=True)
     model.eval()
@@ -88,7 +91,7 @@ def denoise_mse_table(model, ev_loader, nz_loader, device, snr_lo, snr_hi):
         p_idx = batch_ev.get("p_idx")
         y = normalize_btc(mix_real_noise(s, n, snr, None if p_idx is None else p_idx.to(device)))
         t = snr_db_to_t(snr, model.timesteps, snr_lo, snr_hi)
-        out = model(s, t_steps=t, x_obs=y)
+        out = model(s, t_steps=t, x_obs=y, apply_huygens=False)
         mses.append(torch.mean((out["x_hat"] - s) ** 2, dim=(1, 2)).cpu())
     mses = torch.cat(mses).numpy()
     return {"mse_mean": float(mses.mean()), "mse_std": float(mses.std()), "n": int(len(mses))}
@@ -155,7 +158,7 @@ def main():
         num_workers=2,
     )
 
-    report = {"objective": "recover_event_from_stead_noise_mix", "denoise_mse": {}, "pick_snr_denoise": {}}
+    report = {"objective": "recover_event_from_stead_noise_mix_v3", "denoise_mse": {}, "pick_snr_denoise": {}}
     print("[eval] denoise MSE (event+STEAD noise → event)…", flush=True)
     for name, model in models.items():
         report["denoise_mse"][name] = denoise_mse_table(
@@ -218,9 +221,9 @@ def main():
 
     (args.output_dir / "compare.json").write_text(json.dumps(report, indent=2))
     lines = [
-        "# HDD pilot v2 — event + STEAD noise denoise",
+        "# HDD pilot v3 — weak frozen residual-H denoise",
         "",
-        "GT = event waveform; observation = event + STEAD noise (+ physical degrade in train).",
+        "GT = event; obs = event + STEAD noise; train optional residual-H (α) from c2f; infer = denoise_obs.",
         "",
         f"- Denoise MSE: huygens **{h_mse:.4f}** vs gaussian **{g_mse:.4f}** → **{report['verdict']['denoise_mse_winner']}**",
         f"- Real-noise −5 dB denoise ΔP vs raw: huygens **{h_d5:+.4f}**, gaussian **{g_d5:+.4f}**",

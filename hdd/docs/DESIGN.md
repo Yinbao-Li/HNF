@@ -56,10 +56,10 @@ Optional later: pick consistency (freeze c2f on \(\hat s\)); do **not** optimize
 
 ## 6. Minimal experiment ladder (when approved)
 
-1. **Smoke / pilot v2:** event+STEAD-noise mix; Huygens vs Gaussian matched budget; denoise MSE + pick@−5 dB via `denoise_obs`.  
-2. **Joint:** feed \(\hat s\) into frozen c2f; then light FT.  
-3. **OOD:** OBS / Mars zero-shot and small FT of noise scale only.  
-4. Stop if −5 dB / OBS pick Δ trivial or onsets shift systematically.
+1. **pilot v2:** event+noise mix with full Markov \(\mathcal{H}\) — failed (H step-1 destroys corr).  
+2. **pilot v3:** freeze c2f \(\mathcal{H}\), residual mix \(h\leftarrow(1-\alpha)h+\alpha\mathcal{H}(h)\), short \(T\), sensor denoise primary (`physics_prob`), infer = `denoise_obs` without H.  
+3. **Joint:** feed \(\hat s\) into frozen c2f; then light FT.  
+4. **OOD:** OBS / Mars zero-shot and small FT of noise scale only.
 
 ## 7. Non-goals (this design)
 

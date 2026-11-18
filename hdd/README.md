@@ -30,6 +30,6 @@ bash hdd/scripts/hdd_pilot_compare.sh
 
 ## Status
 
-- pilot_v1: self-degrade of STEAD traces (misaligned denoise claim).
-- **pilot_v2:** event+noise pairing (this objective). Run `bash hdd/scripts/hdd_pilot_compare.sh`.
+- pilot_v1/v2: full Markov H was too destructive; Huygens hurt picks.
+- **pilot_v3:** freeze c2f Huygens, residual mix α, short T, sensor denoise primary. `bash hdd/scripts/hdd_pilot_compare.sh`
 - Do **not** push to remote unless asked; TGRS `main.tex` untouched.
