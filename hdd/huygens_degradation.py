@@ -246,13 +246,25 @@ class HuygensDegradationDiffusion(nn.Module):
         h_r, h_i, _ = self.degrade.forward_degrade(h0_r, h0_i, t_steps)
         return h_r, h_i, h0_r, h0_i
 
-    def forward(self, x0: torch.Tensor, t_steps: Optional[torch.Tensor] = None) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        x0: torch.Tensor,
+        t_steps: Optional[torch.Tensor] = None,
+        x_obs: Optional[torch.Tensor] = None,
+    ) -> dict[str, torch.Tensor]:
+        """x0 = clean GT waveform; x_obs = optional noisy observation (defaults to x0).
+
+        Forward degrades from x_obs (sensor-noisy and/or physical); reverse predicts x0.
+        Identity regularizer always uses encode(x0).
+        """
         b = x0.size(0)
         device = x0.device
         if t_steps is None:
             t_steps = torch.randint(1, self.timesteps + 1, (b,), device=device)
-        h_r, h_i, h0_r, h0_i = self.forward_degrade_waveform(x0, t_steps)
+        x_in = x0 if x_obs is None else x_obs
+        h_r, h_i, _, _ = self.forward_degrade_waveform(x_in, t_steps)
         x_hat = self.reverse(h_r, h_i, t_steps)
+        h0_r, h0_i = self.encode(x0)
         x_id = self.decode0(h0_r, h0_i)
         return {
             "x_hat": x_hat,
@@ -261,6 +273,22 @@ class HuygensDegradationDiffusion(nn.Module):
             "h_t_real": h_r,
             "h0_real": h0_r,
         }
+
+    def denoise_obs(
+        self, x_obs: torch.Tensor, t_steps: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Inference: reverse from observation (no extra H unless encoded path degrades)."""
+        b = x_obs.size(0)
+        device = x_obs.device
+        if t_steps is None:
+            t_steps = torch.full((b,), max(1, self.timesteps // 2), device=device, dtype=torch.long)
+        h_r, h_i = self.encode(x_obs)
+        # Light field noise so reverse sees non-zero residual scale at t (sensor path).
+        u = t_steps.float() / float(self.timesteps)
+        sig = (self.degrade.sigma_min + (self.degrade.sigma_max - self.degrade.sigma_min) * u).view(-1, 1, 1)
+        h_r = h_r + 0.15 * sig * torch.randn_like(h_r)
+        h_i = h_i + 0.15 * sig * torch.randn_like(h_i)
+        return self.reverse(h_r, h_i, t_steps)
 
     def reconstruction_loss(self, x0: torch.Tensor, out: dict[str, torch.Tensor], id_weight: float = 0.1) -> torch.Tensor:
         rec = F.mse_loss(out["x_hat"], x0)

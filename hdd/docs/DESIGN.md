@@ -26,18 +26,17 @@ with \(h_0 = E(x)\) (encode 3C window → field) and \(x_t = R(h_t)\) (readout b
 
 ## 3. Reverse process (what we train)
 
-Predict one of:
+**Supervised denoise pairing (pilot v2):**
 
-- \(\hat\varepsilon_t\) given \((h_t,t)\), or  
-- \(\hat h_0\) (or \(\hat x_0\)) given \((h_t,t)\), or  
-- residual field correction \(\Delta h\) inside a **Huygens-backed** reverse net.
+- \(s\) = STEAD **event** waveform (no dataset-side real-noise aug) — **GT**  
+- \(n\) = STEAD **noise** category trace  
+- \(y = s + \alpha n\) at random SNR (dB); optionally map SNR → discrete \(t\)  
+- Encode \(y\), apply physical degrade \(\mathcal{H}\) (or Gaussian ablation), reverse \(\rightarrow\hat s\)  
+- Loss: \(\|\hat s - s\|\) (+ envelope + encode identity on \(s\))
 
-Losses (pre-register before runs):
+Predict \(\hat x_0=\hat s\) given \((h_t,t)\) from the **observation** path (not “STEAD whatever as clean”).
 
-1. **Reconstruction:** \(\|\hat x_0 - x_0\|\) (waveform / envelope).  
-2. **Pick consistency (optional joint):** freeze or FT c2f on \(\hat x_0\); det/P/S loss.  
-3. **Onset fidelity:** penalize shift of energy near labeled P/S.  
-4. **Do not** optimize only cosmetic SNR.
+Optional later: pick consistency (freeze c2f on \(\hat s\)); do **not** optimize only cosmetic SNR.
 
 ## 4. Why this might beat Gaussian diffusion for seismology
 
@@ -57,8 +56,8 @@ Losses (pre-register before runs):
 
 ## 6. Minimal experiment ladder (when approved)
 
-1. **Smoke:** \(T=4\), freeze Huygens from `imp_RSP`, train reverse \(\hat x_0\) on STEAD; compare SNR/pick vs DeepDenoiser cascade & Gaussian DDPM small U-Net.  
-2. **Joint:** feed \(\hat x_0\) into frozen c2f; then light FT.  
+1. **Smoke / pilot v2:** event+STEAD-noise mix; Huygens vs Gaussian matched budget; denoise MSE + pick@−5 dB via `denoise_obs`.  
+2. **Joint:** feed \(\hat s\) into frozen c2f; then light FT.  
 3. **OOD:** OBS / Mars zero-shot and small FT of noise scale only.  
 4. Stop if −5 dB / OBS pick Δ trivial or onsets shift systematically.
 

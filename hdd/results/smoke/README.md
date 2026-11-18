@@ -1,4 +1,4 @@
-# HDD smoke
+# HDD smoke (event+noise denoise)
 
-Minimal Huygens physical-degradation diffusion train.
-mode=gaussian best_val_mse=0.1239 ep=12
+GT = STEAD event; obs = event + STEAD noise (+ physical degrade).
+mode=huygens best_val_mse=1.0065 ep=1

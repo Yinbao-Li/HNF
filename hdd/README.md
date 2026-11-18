@@ -2,7 +2,7 @@
 
 **New paper track** (not IEEE TGRS / not `paper/tgrs`).
 
-Physical forward process \(h_t=\mathcal{H}(h_{t-1})+\sigma_t\varepsilon\), learned reverse \(\rightarrow\hat x_0\).
+**Objective (v2):** GT = STEAD event \(s\); obs \(y=s+\) STEAD noise; physical forward on \(y\), reverse \(\rightarrow\hat s\).
 
 ## Layout
 
@@ -30,5 +30,6 @@ bash hdd/scripts/hdd_pilot_compare.sh
 
 ## Status
 
-- Smoke + pilot_v1: Gaussian recon currently better; heuristic real-noise reverse hurts picks.
+- pilot_v1: self-degrade of STEAD traces (misaligned denoise claim).
+- **pilot_v2:** event+noise pairing (this objective). Run `bash hdd/scripts/hdd_pilot_compare.sh`.
 - Do **not** push to remote unless asked; TGRS `main.tex` untouched.

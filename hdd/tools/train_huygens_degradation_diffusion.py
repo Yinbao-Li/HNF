@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Minimal trainable Huygens physical-degradation diffusion (new paper / HDD).
+"""Train HDD: recover STEAD event s from y = s + real noise (+ physical degrade).
 
   python hdd/tools/train_huygens_degradation_diffusion.py --device cuda --epochs 2 \
     --samples-per-epoch 8000 --output-dir hdd/outputs/smoke
@@ -23,6 +23,7 @@ _REPO = _HDD.parent
 sys.path.insert(0, str(_REPO))
 
 from hdd.huygens_degradation import HuygensDegradationDiffusion  # noqa: E402
+from hdd.sensor_noise import mix_real_noise, normalize_btc, snr_db_to_t  # noqa: E402
 from hnf.stead_picking_dataset import STEADPickingDataset  # noqa: E402
 from tools.train_stead_picking import move_batch_to_device  # noqa: E402
 
@@ -42,22 +43,73 @@ def parse_args():
     p.add_argument("--mode", choices=["huygens", "gaussian"], default="huygens")
     p.add_argument("--freeze-huygens", action="store_true", default=False)
     p.add_argument("--max-train-events", type=int, default=20000)
-    p.add_argument("--max-train-noise", type=int, default=5000)
+    p.add_argument("--max-train-noise", type=int, default=10000)
     p.add_argument("--max-val", type=int, default=1000)
+    p.add_argument("--snr-db-min", type=float, default=-5.0)
+    p.add_argument("--snr-db-max", type=float, default=15.0)
+    p.add_argument(
+        "--t-from-snr",
+        action="store_true",
+        default=True,
+        help="Map mix SNR → discrete t (lower SNR → larger t)",
+    )
+    p.add_argument("--no-t-from-snr", action="store_false", dest="t_from_snr")
+    p.add_argument(
+        "--mix-prob",
+        type=float,
+        default=1.0,
+        help="Prob of mixing STEAD noise onto event (else obs=s, still physical degrade)",
+    )
     return p.parse_args()
 
 
+def make_obs(batch_ev, batch_nz, args, device):
+    """Return (s, y, t_steps) with s=GT event, y=observation."""
+    s = normalize_btc(batch_ev["x"])
+    n = normalize_btc(batch_nz["x"])
+    b = s.size(0)
+    snr = torch.empty(b, device=device).uniform_(args.snr_db_min, args.snr_db_max)
+    p_idx = batch_ev.get("p_idx")
+    if p_idx is not None:
+        p_idx = p_idx.to(device)
+    mix_mask = torch.rand(b, device=device) < float(args.mix_prob)
+    y = s.clone()
+    if mix_mask.any():
+        y_m = mix_real_noise(s[mix_mask], n[mix_mask], snr[mix_mask], None if p_idx is None else p_idx[mix_mask])
+        y[mix_mask] = y_m
+    y = normalize_btc(y)
+    if args.t_from_snr:
+        t_steps = snr_db_to_t(snr, args.timesteps, args.snr_db_min, args.snr_db_max)
+        # unmixed: random t (physical-only path)
+        if (~mix_mask).any():
+            t_steps = t_steps.clone()
+            t_steps[~mix_mask] = torch.randint(
+                1, args.timesteps + 1, ((~mix_mask).sum().item(),), device=device
+            )
+    else:
+        t_steps = torch.randint(1, args.timesteps + 1, (b,), device=device)
+    return s, y, t_steps
+
+
 @torch.no_grad()
-def eval_recon(model, loader, device):
+def eval_denoise(model, ev_loader, nz_loader, device, args):
+    """MSE of x_hat vs event GT under mixed STEAD noise (+ degrade)."""
     model.eval()
     tot, n = 0.0, 0
-    for batch in loader:
-        batch = move_batch_to_device(batch, device)
-        x = batch["x"]
-        out = model(x)
-        mse = torch.mean((out["x_hat"] - x) ** 2).item()
-        tot += mse * x.size(0)
-        n += x.size(0)
+    nz_iter = iter(nz_loader)
+    for batch_ev in ev_loader:
+        try:
+            batch_nz = next(nz_iter)
+        except StopIteration:
+            nz_iter = iter(nz_loader)
+            batch_nz = next(nz_iter)
+        batch_ev = move_batch_to_device(batch_ev, device)
+        batch_nz = move_batch_to_device(batch_nz, device)
+        s, y, t_steps = make_obs(batch_ev, batch_nz, args, device)
+        out = model(s, t_steps=t_steps, x_obs=y)
+        mse = torch.mean((out["x_hat"] - s) ** 2).item()
+        tot += mse * s.size(0)
+        n += s.size(0)
     return {"mse": tot / max(n, 1)}
 
 
@@ -81,40 +133,75 @@ def main():
     ).to(device)
     n_all = sum(p.numel() for p in model.parameters())
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[hdd] mode={args.mode} params={n_all:,} trainable={n_tr:,} T={args.timesteps} device={device}", flush=True)
+    print(
+        f"[hdd] mode={args.mode} denoise_pair=1 params={n_all:,} trainable={n_tr:,} "
+        f"T={args.timesteps} snr=[{args.snr_db_min},{args.snr_db_max}] device={device}",
+        flush=True,
+    )
 
-    train_ds = STEADPickingDataset(
+    # GT = events only (no dataset-side real-noise aug). Noise pool separate.
+    train_ev = STEADPickingDataset(
         "train",
         seq_len=6000,
         max_event_traces=args.max_train_events,
-        max_noise_traces=args.max_train_noise,
+        max_noise_traces=0,
         seed=args.seed,
-        augment=True,
-        fresh_augment=True,
-        aug_real_noise_prob=0.5,
-        aug_real_noise_snr_db=(-5.0, 15.0),
-        aug_gauss_prob=0.3,
-        aug_noise_snr_db=(5.0, 20.0),
+        augment=False,
         load_geometry=False,
     )
-    val_ds = STEADPickingDataset(
+    train_nz = STEADPickingDataset(
+        "train",
+        seq_len=6000,
+        max_event_traces=0,
+        max_noise_traces=args.max_train_noise,
+        seed=args.seed + 1,
+        augment=False,
+        load_geometry=False,
+    )
+    val_ev = STEADPickingDataset(
         "val",
         seq_len=6000,
-        max_event_traces=args.max_val // 2,
-        max_noise_traces=args.max_val // 2,
+        max_event_traces=max(args.max_val // 2, 1),
+        max_noise_traces=0,
         seed=args.seed,
+        augment=False,
         load_geometry=False,
     )
-    train_loader = DataLoader(
-        train_ds,
+    val_nz = STEADPickingDataset(
+        "val",
+        seq_len=6000,
+        max_event_traces=0,
+        max_noise_traces=max(args.max_val // 2, 1),
+        seed=args.seed + 1,
+        augment=False,
+        load_geometry=False,
+    )
+    if len(train_ev) == 0 or len(train_nz) == 0:
+        raise RuntimeError(f"empty pools: events={len(train_ev)} noise={len(train_nz)}")
+
+    pin = device.type == "cuda"
+    train_ev_loader = DataLoader(
+        train_ev,
         batch_size=args.batch_size,
-        sampler=RandomSampler(train_ds, replacement=True, num_samples=args.samples_per_epoch),
+        sampler=RandomSampler(train_ev, replacement=True, num_samples=args.samples_per_epoch),
         num_workers=args.num_workers,
-        pin_memory=device.type == "cuda",
+        pin_memory=pin,
         drop_last=True,
     )
-    val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers
+    train_nz_loader = DataLoader(
+        train_nz,
+        batch_size=args.batch_size,
+        sampler=RandomSampler(train_nz, replacement=True, num_samples=args.samples_per_epoch),
+        num_workers=args.num_workers,
+        pin_memory=pin,
+        drop_last=True,
+    )
+    val_ev_loader = DataLoader(val_ev, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    val_nz_loader = DataLoader(
+        val_nz,
+        batch_size=args.batch_size,
+        sampler=RandomSampler(val_nz, replacement=True, num_samples=max(len(val_ev), args.batch_size)),
+        num_workers=args.num_workers,
     )
 
     opt = torch.optim.AdamW(
@@ -127,23 +214,22 @@ def main():
         model.train()
         t0 = time.time()
         run, n = 0.0, 0
-        for batch in train_loader:
-            batch = move_batch_to_device(batch, device)
-            x = batch["x"]
-            # demean/std like picker
-            x = (x - x.mean(1, keepdim=True)) / x.std(1, keepdim=True).clamp_min(1e-6)
+        for batch_ev, batch_nz in zip(train_ev_loader, train_nz_loader):
+            batch_ev = move_batch_to_device(batch_ev, device)
+            batch_nz = move_batch_to_device(batch_nz, device)
+            s, y, t_steps = make_obs(batch_ev, batch_nz, args, device)
             opt.zero_grad(set_to_none=True)
-            out = model(x)
-            loss = model.reconstruction_loss(x, out)
+            out = model(s, t_steps=t_steps, x_obs=y)
+            loss = model.reconstruction_loss(s, out)
             if not torch.isfinite(loss):
                 continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            run += float(loss.detach()) * x.size(0)
-            n += x.size(0)
+            run += float(loss.detach()) * s.size(0)
+            n += s.size(0)
         tr_loss = run / max(n, 1)
-        val = eval_recon(model, val_loader, device)
+        val = eval_denoise(model, val_ev_loader, val_nz_loader, device, args)
         row = {"epoch": ep, "train_loss": tr_loss, "val_mse": val["mse"], "sec": time.time() - t0}
         history.append(row)
         print(
@@ -156,6 +242,7 @@ def main():
             "args": vars(args),
             "val": val,
             "history": history,
+            "objective": "recover_event_from_stead_noise_mix",
         }
         torch.save(ckpt, args.output_dir / "last.pt")
         if val["mse"] < best["mse"]:
@@ -166,16 +253,19 @@ def main():
     summary = {
         "project": "huygens_degradation_diffusion",
         "paper": "HDD (new; not TGRS)",
+        "objective": "recover_event_from_stead_noise_mix",
         "mode": args.mode,
         "best": best,
         "history": history,
         "n_params": n_all,
         "n_trainable": n_tr,
+        "snr_db": [args.snr_db_min, args.snr_db_max],
     }
     (args.output_dir / "SUMMARY.json").write_text(json.dumps(summary, indent=2))
     (results_dir / "SUMMARY.json").write_text(json.dumps(summary, indent=2))
     (results_dir / "README.md").write_text(
-        "# HDD smoke\n\nMinimal Huygens physical-degradation diffusion train.\n"
+        "# HDD smoke (event+noise denoise)\n\n"
+        "GT = STEAD event; obs = event + STEAD noise (+ physical degrade).\n"
         f"mode={args.mode} best_val_mse={best['mse']:.4f} ep={best.get('epoch')}\n"
     )
     print(f"[done] best={best} → {args.output_dir} / {results_dir}", flush=True)
