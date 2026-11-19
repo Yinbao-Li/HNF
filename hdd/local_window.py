@@ -33,13 +33,21 @@ def crop_windows(x: torch.Tensor, starts: torch.Tensor, win: int) -> torch.Tenso
 
 
 def paste_windows(
-    full: torch.Tensor, patches: torch.Tensor, starts: torch.Tensor, blend: int = 32
+    full: torch.Tensor,
+    patches: torch.Tensor,
+    starts: torch.Tensor,
+    blend: int = 32,
+    mix: float = 1.0,
 ) -> torch.Tensor:
-    """Paste (B,win,C) patches into full (B,T,C) with optional edge blend."""
+    """Paste (B,win,C) into full (B,T,C).
+
+    mix=1 replaces the window (with edge ramp); mix<1 keeps (1-mix)*original + mix*patch.
+    """
     out = full.clone()
     b, t, _ = full.shape
     win = patches.size(1)
     blend = max(0, min(blend, win // 4))
+    mix = float(mix)
     for i in range(b):
         s0 = int(starts[i].item())
         s1 = min(t, s0 + win)
@@ -47,14 +55,16 @@ def paste_windows(
         if w <= 0:
             continue
         patch = patches[i, :w]
+        orig = out[i, s0:s1]
+        fused = (1.0 - mix) * orig + mix * patch
         if blend > 0 and w > 2 * blend:
             ramp = torch.ones(w, device=full.device, dtype=full.dtype)
             ramp[:blend] = torch.linspace(0, 1, blend, device=full.device, dtype=full.dtype)
             ramp[-blend:] = torch.linspace(1, 0, blend, device=full.device, dtype=full.dtype)
             ramp = ramp.view(w, 1)
-            out[i, s0:s1] = out[i, s0:s1] * (1 - ramp) + patch * ramp
+            out[i, s0:s1] = orig * (1 - ramp) + fused * ramp
         else:
-            out[i, s0:s1] = patch
+            out[i, s0:s1] = fused
     return out
 
 

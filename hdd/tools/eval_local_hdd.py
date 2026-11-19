@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Eval local HDD: denoise P-window, paste back, frozen c2f pick.
+"""Eval local HDD inference protocols (no retrain).
 
   python hdd/tools/eval_local_hdd.py \
     --huygens hdd/outputs/local_huygens/best.pt \
-    --gaussian hdd/outputs/local_gaussian/best.pt
+    --gaussian hdd/outputs/local_gaussian/best.pt \
+    --propose c2f --paste soft --mix 0.5 \
+    --output-dir hdd/results/pilot_local_infer
 """
 
 from __future__ import annotations
@@ -22,12 +24,7 @@ _REPO = _HDD.parent
 sys.path.insert(0, str(_REPO))
 
 from hdd.huygens_degradation import HuygensDegradationDiffusion  # noqa: E402
-from hdd.local_window import (  # noqa: E402
-    clamp_centers,
-    crop_windows,
-    energy_peak_centers,
-    paste_windows,
-)
+from hdd.local_window import clamp_centers, crop_windows, energy_peak_centers, paste_windows  # noqa: E402
 from hdd.sensor_noise import normalize_btc, snr_db_to_t  # noqa: E402
 from hnf.robust_aug import add_real_noise  # noqa: E402
 from tools.eval_snr_curve import load_sets  # noqa: E402
@@ -45,13 +42,20 @@ def parse_args():
     p.add_argument("--n-events", type=int, default=1500)
     p.add_argument("--n-noise", type=int, default=500)
     p.add_argument("--seed", type=int, default=7)
-    p.add_argument("--output-dir", type=Path, default=_HDD / "results" / "pilot_local")
-    p.add_argument("--propose", choices=["gt", "energy"], default="energy",
-                   help="Window center: labeled P or energy peak (optionally near P)")
+    p.add_argument("--output-dir", type=Path, default=_HDD / "results" / "pilot_local_infer")
+    p.add_argument("--propose", choices=["gt", "energy", "c2f"], default="c2f")
+    p.add_argument("--paste", choices=["replace", "soft"], default="soft")
+    p.add_argument("--mix", type=float, default=0.5, help="soft paste: weight on denoised patch")
+    p.add_argument("--blend", type=int, default=48)
+    p.add_argument(
+        "--grid",
+        action="store_true",
+        help="Sweep propose×paste protocols with existing ckpts",
+    )
     return p.parse_args()
 
 
-def build_from_ckpt(path: Path, device: torch.device) -> tuple[HuygensDegradationDiffusion, dict]:
+def build_from_ckpt(path: Path, device: torch.device) -> HuygensDegradationDiffusion:
     ck = torch.load(path, map_location=device, weights_only=False)
     a = ck.get("args", {})
     if not isinstance(a, dict):
@@ -75,39 +79,55 @@ def build_from_ckpt(path: Path, device: torch.device) -> tuple[HuygensDegradatio
     ).to(device)
     model.load_state_dict(ck["state_dict"], strict=True)
     model.eval()
-    return model, a
+    return model
+
+
+@torch.no_grad()
+def c2f_p_peaks(picker, waves_btc: np.ndarray, device, det_th: float = 0.5) -> np.ndarray:
+    """Coarse P sample indices from frozen c2f (argmax of gated P curve)."""
+    det, p, _ = run_c2f(picker, waves_btc, device, 64, det_th)
+    # p: (N,T) half; if no det, still take argmax
+    peaks = p.float().argmax(dim=-1).cpu().numpy().astype(np.int64)
+    return peaks
+
+
+def onset_stats(pred_p: np.ndarray, gt_p: np.ndarray, tol: int = 50) -> dict:
+    err = np.abs(pred_p.astype(np.float64) - gt_p.astype(np.float64))
+    return {
+        "mae_samples": float(err.mean()),
+        "mae_sec": float(err.mean() / 100.0),
+        "within_0.5s": float((err <= tol).mean()),
+        "n": int(len(err)),
+    }
 
 
 @torch.no_grad()
 def local_denoise_full(
     model: HuygensDegradationDiffusion,
     waves_btc: np.ndarray,
-    p_idx: np.ndarray,
+    centers_np: np.ndarray,
     device: torch.device,
-    propose: str,
     snr_db: float | None,
+    mix: float,
+    blend: int,
 ) -> np.ndarray:
-    """waves (N,3,T) → denoise local window → paste → (N,3,T)."""
     fine = model.encode.fine_len
     outs = []
     bs = 16
     for a in range(0, len(waves_btc), bs):
         w = waves_btc[a : a + bs]
-        x = torch.from_numpy(w).to(device).transpose(1, 2).contiguous()  # B,T,3
-        x = normalize_btc(x)
-        p = torch.from_numpy(p_idx[a : a + bs]).to(device)
-        if propose == "gt":
-            centers = p.clamp(0, x.size(1) - 1)
-        else:
-            centers = energy_peak_centers(x, search=p, radius=300)
-        starts = clamp_centers(centers, x.size(1), fine)
-        patch = normalize_btc(crop_windows(x, starts, fine))
+        x = torch.from_numpy(w).to(device).transpose(1, 2).contiguous()
+        x_n = normalize_btc(x)
+        centers = torch.from_numpy(centers_np[a : a + bs]).to(device)
+        starts = clamp_centers(centers, x_n.size(1), fine)
+        patch = normalize_btc(crop_windows(x_n, starts, fine))
         if snr_db is None:
             t = torch.full((patch.size(0),), max(1, model.timesteps // 2), device=device, dtype=torch.long)
         else:
             t = snr_db_to_t(torch.full((patch.size(0),), float(snr_db), device=device), model.timesteps)
         hat = model.denoise_obs(patch, t)
-        full = paste_windows(x, hat, starts, blend=32)
+        # paste onto the same normalized full trace the picker will see scale of
+        full = paste_windows(x_n, hat, starts, blend=blend, mix=mix)
         outs.append(full.transpose(1, 2).cpu().numpy().astype(np.float32))
     return np.concatenate(outs, 0)
 
@@ -115,7 +135,58 @@ def local_denoise_full(
 def pick_f1(picker, waves, y, device):
     det, p, s = run_c2f(picker, waves, device, 64, 0.5)
     m = metrics_at(det, p, s, y, "eqt", 0.3, 0.5, 50, device)
-    return {k: m[k] for k in ("p_f1", "p_precision", "p_recall", "s_f1", "s_precision", "s_recall")}
+    peaks = p.float().argmax(dim=-1).cpu().numpy().astype(np.int64)
+    return {k: m[k] for k in ("p_f1", "p_precision", "p_recall", "s_f1", "s_precision", "s_recall")}, peaks
+
+
+def resolve_centers(propose, waves_ev, p_gt, picker, device) -> np.ndarray:
+    if propose == "gt":
+        return p_gt.copy()
+    if propose == "energy":
+        x = torch.from_numpy(waves_ev).to(device).transpose(1, 2).contiguous()
+        x = normalize_btc(x)
+        c = energy_peak_centers(x, search=torch.from_numpy(p_gt).to(device), radius=300)
+        return c.cpu().numpy().astype(np.int64)
+    # c2f coarse P on the noisy observation itself
+    return c2f_p_peaks(picker, waves_ev, device)
+
+
+def eval_protocol(models, picker, ev_w, only_w, pool_w, y_ev, y, p_gt, device, propose, mix, blend, snr_tags):
+    n_ev = len(ev_w)
+    out = {}
+    for tag, snr in snr_tags:
+        if snr is None:
+            w_ev = ev_w.astype(np.float32)
+        else:
+            w_ev = np.stack(
+                [add_real_noise(ev_w[i], int(p_gt[i]), pool_w[i], float(snr)) for i in range(n_ev)]
+            ).astype(np.float32)
+        waves_raw = np.concatenate([w_ev, only_w.astype(np.float32)], 0)
+        centers = resolve_centers(propose, w_ev, p_gt, picker, device)
+        raw_m, raw_peaks = pick_f1(picker, waves_raw, y, device)
+        row = {
+            "raw": raw_m,
+            "raw_onset": onset_stats(raw_peaks[:n_ev], p_gt),
+            "centers_mae_vs_gt": float(np.abs(centers.astype(np.float64) - p_gt).mean()),
+        }
+        for name, model in models.items():
+            den_ev = local_denoise_full(model, w_ev, centers, device, snr, mix=mix, blend=blend)
+            den = np.concatenate([den_ev, only_w.astype(np.float32)], 0)
+            m, peaks = pick_f1(picker, den, y, device)
+            row[name] = m
+            row[f"{name}_delta_p_vs_raw"] = float(m["p_f1"] - raw_m["p_f1"])
+            row[f"{name}_onset"] = onset_stats(peaks[:n_ev], p_gt)
+            row[f"{name}_onset_mae_delta"] = float(
+                row[f"{name}_onset"]["mae_samples"] - row["raw_onset"]["mae_samples"]
+            )
+        out[tag] = row
+        print(
+            f"  [{propose}/mix={mix:.2f}] {tag}: raw P={raw_m['p_f1']:.4f} "
+            f"H ΔP={row['huygens_delta_p_vs_raw']:+.4f} (onsetΔMAE={row['huygens_onset_mae_delta']:+.1f}) "
+            f"G ΔP={row['gaussian_delta_p_vs_raw']:+.4f} (onsetΔMAE={row['gaussian_onset_mae_delta']:+.1f})",
+            flush=True,
+        )
+    return out
 
 
 def main():
@@ -123,8 +194,8 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     models = {
-        "huygens": build_from_ckpt(args.huygens, device)[0],
-        "gaussian": build_from_ckpt(args.gaussian, device)[0],
+        "huygens": build_from_ckpt(args.huygens, device),
+        "gaussian": build_from_ckpt(args.gaussian, device),
     }
     picker, _, _ = load_model(args.picker, device)
 
@@ -137,46 +208,61 @@ def main():
         "s_valid": torch.cat([torch.ones(n_ev), torch.zeros(n_nz)]).bool(),
         "is_event": torch.cat([torch.ones(n_ev), torch.zeros(n_nz)]).bool(),
     }
-    p_ev = y_ev["p_idx"].numpy().astype(np.int64)
+    p_gt = y_ev["p_idx"].numpy().astype(np.int64)
+    snr_tags = [("clean", None), ("0", 0.0), ("-5", -5.0)]
 
-    report = {"propose": args.propose, "pick": {}}
-    print(f"[eval-local] propose={args.propose}", flush=True)
-    for tag, snr in [("clean", None), ("0", 0.0), ("-5", -5.0)]:
-        if snr is None:
-            w_ev = ev_w.astype(np.float32)
-        else:
-            w_ev = np.stack(
-                [add_real_noise(ev_w[i], int(p_ev[i]), pool_w[i], float(snr)) for i in range(n_ev)]
-            ).astype(np.float32)
-        waves = np.concatenate([w_ev, only_w.astype(np.float32)], 0)
-        # noise traces: no local denoise (keep raw)
-        row = {"raw": pick_f1(picker, waves, y, device)}
-        for name, model in models.items():
-            den_ev = local_denoise_full(model, w_ev, p_ev, device, args.propose, snr)
-            den = np.concatenate([den_ev, only_w.astype(np.float32)], 0)
-            row[name] = pick_f1(picker, den, y, device)
-            row[f"{name}_delta_p_vs_raw"] = float(row[name]["p_f1"] - row["raw"]["p_f1"])
-        report["pick"][tag] = row
-        print(
-            f"  {tag}: raw P={row['raw']['p_f1']:.4f} "
-            f"huygens Δ{row['huygens_delta_p_vs_raw']:+.4f} gauss Δ{row['gaussian_delta_p_vs_raw']:+.4f}",
-            flush=True,
+    if args.grid:
+        protocols = [
+            ("energy", 1.0, 32),   # old baseline
+            ("c2f", 1.0, 48),
+            ("c2f", 0.5, 48),
+            ("c2f", 0.35, 48),
+            ("gt", 0.5, 48),       # oracle center upper bound
+        ]
+    else:
+        mix = 1.0 if args.paste == "replace" else float(args.mix)
+        protocols = [(args.propose, mix, int(args.blend))]
+
+    report = {"protocols": {}}
+    best = None
+    for propose, mix, blend in protocols:
+        key = f"propose={propose}|mix={mix:.2f}|blend={blend}"
+        print(f"[eval-local] {key}", flush=True)
+        block = eval_protocol(
+            models, picker, ev_w, only_w, pool_w, y_ev, y, p_gt, device, propose, mix, blend, snr_tags
         )
+        report["protocols"][key] = block
+        h = block["-5"]["huygens_delta_p_vs_raw"]
+        g = block["-5"]["gaussian_delta_p_vs_raw"]
+        h_on = block["-5"]["huygens_onset_mae_delta"]
+        score = h  # primary: less negative / more positive ΔP
+        cand = {"key": key, "delta_p_h": h, "delta_p_g": g, "onset_mae_delta_h": h_on, "score": score}
+        if best is None or cand["score"] > best["score"]:
+            best = cand
 
-    h = report["pick"]["-5"]["huygens_delta_p_vs_raw"]
-    g = report["pick"]["-5"]["gaussian_delta_p_vs_raw"]
     report["verdict"] = {
-        "pick_winner_m5": "huygens" if h > g + 1e-4 else ("gaussian" if g > h + 1e-4 else "tie"),
-        "delta_p_huygens_m5": h,
-        "delta_p_gaussian_m5": g,
-        "note": "Local P-window physical-degradation diffusion; paste-back then frozen c2f.",
+        "best_protocol": best,
+        "note": (
+            "Inference-only sweep on frozen local HDD ckpts. "
+            "Centers from c2f/energy/gt; soft paste keeps (1-mix)*raw + mix*denoise in the P window."
+        ),
     }
     (args.output_dir / "compare.json").write_text(json.dumps(report, indent=2))
-    (args.output_dir / "CONCLUSION.md").write_text(
-        "# HDD local P-window pilot\n\n"
-        f"- propose={args.propose}\n"
-        f"- −5 dB ΔP: huygens **{h:+.4f}**, gaussian **{g:+.4f}** → **{report['verdict']['pick_winner_m5']}**\n"
-    )
+    lines = [
+        "# HDD local inference protocol sweep",
+        "",
+        f"- Best by −5 dB ΔP: **{best['key']}**",
+        f"- Huygens ΔP={best['delta_p_h']:+.4f}, Gaussian ΔP={best['delta_p_g']:+.4f}",
+        f"- Huygens onset ΔMAE={best['onset_mae_delta_h']:+.1f} samples",
+        "",
+        report["verdict"]["note"],
+        "",
+    ]
+    for key, block in report["protocols"].items():
+        h = block["-5"]["huygens_delta_p_vs_raw"]
+        g = block["-5"]["gaussian_delta_p_vs_raw"]
+        lines.append(f"- `{key}` −5 dB: H {h:+.4f} / G {g:+.4f}")
+    (args.output_dir / "CONCLUSION.md").write_text("\n".join(lines) + "\n")
     print(json.dumps(report["verdict"], indent=2), flush=True)
     print(f"[done] → {args.output_dir}", flush=True)
 

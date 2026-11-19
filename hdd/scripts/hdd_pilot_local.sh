@@ -28,7 +28,7 @@ echo "[local-hdd] eval $(date -Iseconds)" | tee -a "$ROOT/run.log"
 python -u "$HDD/tools/eval_local_hdd.py" \
   --huygens "$HDD/outputs/local_huygens/best.pt" \
   --gaussian "$HDD/outputs/local_gaussian/best.pt" \
-  --propose energy --device cuda --output-dir "$ROOT" \
+  --grid --device cuda --output-dir "$ROOT" \
   2>&1 | tee -a "$ROOT/run.log"
 
 echo "[local-hdd] done $(date -Iseconds)" | tee -a "$ROOT/run.log"
