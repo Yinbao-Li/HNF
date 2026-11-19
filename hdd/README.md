@@ -2,7 +2,9 @@
 
 **New paper track** (not IEEE TGRS / not `paper/tgrs`).
 
-**Objective (v2):** GT = STEAD event \(s\); obs \(y=s+\) STEAD noise; physical forward on \(y\), reverse \(\rightarrow\hat s\).
+**Active track — local physical-degradation diffusion:** denoise a short window around P (≈4 s), with weak frozen residual \(\mathcal{H}\); paste back for picking.
+
+Full-trace pilots v1–v4: no win vs Gaussian (archived under `results/pilot_v*`).
 
 ## Layout
 
@@ -32,5 +34,5 @@ bash hdd/scripts/hdd_pilot_compare.sh
 
 - pilot_v1/v2: full Markov H was too destructive; Huygens hurt picks.
 - **pilot_v3:** freeze c2f Huygens, residual mix α; sensor denoise — Gaussian still edged out.
-- **pilot_v4:** hard physics (reverb/response/emergent/2nd event)+noise. `bash hdd/scripts/hdd_pilot_hard_physics.sh`
+- **pilot_local (active):** `bash hdd/scripts/hdd_pilot_local.sh`
 - Do **not** push to remote unless asked; TGRS `main.tex` untouched.
