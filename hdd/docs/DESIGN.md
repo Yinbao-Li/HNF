@@ -15,9 +15,15 @@ with \(\mathcal{H}\) = frozen `HuygensWaveBlock` (init from c2f `shared.0`), sma
 
 Sensor noise is applied on the full trace before cropping: \(y = s + n\), then window \((s|_P,\, y|_P)\).
 
-## Reverse
+## Reverse + soft paste
 
-Predict clean local waveform \(\hat s|_P\) from the degraded local field. Paste back with edge blend; evaluate with frozen c2f picks.
+Predict local \(\hat s|_P\) from the degraded field. Training and inference use
+
+\[
+\hat s_{\mathrm{soft}} = m\,\hat s|_P + (1-m)\,y|_P,\quad m\approx 0.35
+\]
+
+supervised / pasted against clean \(s|_P\). Window center at inference: frozen c2f coarse P.
 
 ## Gaussian ablation
 

@@ -32,6 +32,7 @@ python hdd/tools/eval_local_hdd.py --huygens hdd/outputs/local_huygens/best.pt \
   --gaussian hdd/outputs/local_gaussian/best.pt --grid --output-dir hdd/results/pilot_local_infer
 ```
 
-Preferred inference: **c2f coarse P center + soft paste** (`mix≈0.35–0.5`), not energy-peak full replace.
+Preferred protocol: train with `--train-mix 0.35`; infer with **c2f coarse P + soft paste**.  
+`bash hdd/scripts/hdd_pilot_local_soft.sh`
 
 Do **not** push unless asked. Not part of TGRS.

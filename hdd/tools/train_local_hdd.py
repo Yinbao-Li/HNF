@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """Local physical-degradation diffusion around P (HDD local track).
 
-Train reverse only on a short window centered near P:
-  y = s + STEAD noise (full), crop P±win/2 → local HDD → reconstruct local s.
+Train on a short window centered near P. Soft-paste objective matches inference:
+  ŝ_soft = mix * reverse(y) + (1-mix) * y  →  supervise ŝ_soft ≈ s
 
-  python hdd/tools/train_local_hdd.py --device cuda --mode huygens --epochs 2
+  python hdd/tools/train_local_hdd.py --device cuda --mode huygens --train-mix 0.35
 """
 
 from __future__ import annotations
@@ -59,7 +59,22 @@ def parse_args():
     p.add_argument("--max-val", type=int, default=1000)
     p.add_argument("--snr-db-min", type=float, default=-5.0)
     p.add_argument("--snr-db-max", type=float, default=15.0)
+    p.add_argument(
+        "--train-mix",
+        type=float,
+        default=0.35,
+        help="Soft paste weight on reverse output; loss uses mix*hat+(1-mix)*y ≈ s",
+    )
     return p.parse_args()
+
+
+def soft_pred(hat: torch.Tensor, y: torch.Tensor, mix: float) -> torch.Tensor:
+    m = float(mix)
+    if m >= 1.0:
+        return hat
+    if m <= 0.0:
+        return y
+    return m * hat + (1.0 - m) * y
 
 
 def win_lens(args):
@@ -106,7 +121,8 @@ def eval_local(model, ev_loader, nz_loader, device, args, fine_len):
         batch_nz = move_batch_to_device(batch_nz, device)
         s, y, t_steps, _ = make_local_batch(batch_ev, batch_nz, args, device, fine_len, train=False)
         out = model(s, t_steps=t_steps, x_obs=y, apply_huygens=False)
-        tot += float(torch.mean((out["x_hat"] - s) ** 2).item()) * s.size(0)
+        pred = soft_pred(out["x_hat"], y, args.train_mix)
+        tot += float(torch.mean((pred - s) ** 2).item()) * s.size(0)
         n += s.size(0)
     return {"mse": tot / max(n, 1)}
 
@@ -148,7 +164,7 @@ def main():
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
         f"[local-hdd] mode={args.mode} win={fine_len} ({duration_sec:.1f}s) dim={args.dim} "
-        f"α={args.h_mix_alpha} trainable={n_tr:,}/{n_all:,} device={device}",
+        f"α={args.h_mix_alpha} train_mix={args.train_mix} trainable={n_tr:,}/{n_all:,} device={device}",
         flush=True,
     )
 
@@ -200,7 +216,10 @@ def main():
             s, y, t_steps, _ = make_local_batch(batch_ev, batch_nz, args, device, fine_len, train=True)
             opt.zero_grad(set_to_none=True)
             out = model(s, t_steps=t_steps, x_obs=y)
-            loss = model.reconstruction_loss(s, out, id_weight=args.id_weight)
+            # Align train with soft-paste inference: supervise blended prediction.
+            out_soft = dict(out)
+            out_soft["x_hat"] = soft_pred(out["x_hat"], y, args.train_mix)
+            loss = model.reconstruction_loss(s, out_soft, id_weight=args.id_weight)
             if not torch.isfinite(loss):
                 continue
             loss.backward()
@@ -219,7 +238,7 @@ def main():
             "args": {**vars(args), "fine_len": fine_len, "coarse_len": coarse_len, "duration_sec": duration_sec},
             "val": val,
             "history": history,
-            "objective": "local_p_window_physical_degradation",
+            "objective": "local_p_window_soft_paste",
             "c2f_huygens": c2f_info,
         }
         torch.save(ckpt, args.output_dir / "last.pt")
@@ -229,8 +248,9 @@ def main():
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2))
 
     summary = {
-        "objective": "local_p_window_physical_degradation",
+        "objective": "local_p_window_soft_paste",
         "mode": args.mode,
+        "train_mix": args.train_mix,
         "fine_len": fine_len,
         "best": best,
         "history": history,
