@@ -74,6 +74,7 @@ def build_from_ckpt(path: Path, device: torch.device) -> HuygensDegradationDiffu
         n_huygens_blocks=1,
         h_mix_alpha=float(a.get("h_mix_alpha", 0.35 if mode == "huygens" else 0.0)),
         physics_prob=float(a.get("physics_prob", 0.7 if mode == "huygens" else 0.0)),
+        forward_style=str(a.get("forward_style", "markov")),
         duration_sec=duration_sec,
         local_window_sec=min(2.0, duration_sec),
     ).to(device)

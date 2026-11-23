@@ -4,16 +4,15 @@
 
 ## Forward
 
-On a short window \(w\) around P:
+On a short window around P. Sensor noise first: \(y=s+n\), then crop.
 
+**Markov (default):** \(h\leftarrow(1-\alpha)h+\alpha\mathcal{H}(h)+\sigma_k\varepsilon\)
+
+**SDE (optional):** Euler–Maruyama of
 \[
-h \leftarrow (1-\alpha)\,h + \alpha\,\mathcal{H}(h),\quad
-h \leftarrow h + \sigma_t\varepsilon
+\mathrm{d}h=\alpha\big(\mathcal{H}(h)-h\big)\,\mathrm{d}t+\sigma(t)\,\mathrm{d}W
 \]
-
-with \(\mathcal{H}\) = frozen `HuygensWaveBlock` (init from c2f `shared.0`), small \(\alpha\), short \(T\).
-
-Sensor noise is applied on the full trace before cropping: \(y = s + n\), then window \((s|_P,\, y|_P)\).
+with \(\Delta t=1/T\), noise scaled by \(\sqrt{\Delta t}\). \(\mathcal{H}\) frozen from c2f `shared.0`.
 
 ## Reverse + soft paste
 

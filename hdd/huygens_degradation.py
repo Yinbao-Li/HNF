@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """Huygens physical-degradation diffusion (new paper; not TGRS).
 
-v3 forward (sensor denoise + optional weak physics):
-  y = s + STEAD noise
-  h = encode(y)
-  optional: h ← (1-α) h + α H(h)  for k=1..t   (frozen/pretrained H)
-  reverse(h,t) → ŝ ≈ s
+Forward styles:
+  markov: h ← (1-α)h + α H(h) + σ_k ε
+  sde:    Euler–Maruyama of  dh = α(H(h)-h) dt + σ(t) dW
+           h ← h + α(H(h)-h) Δt + σ(t) √Δt ε,  Δt=1/T
+
+Reverse: x0-prediction on local window (encode → reverse).
 """
 
 from __future__ import annotations
@@ -81,14 +82,18 @@ class HuygensDegradation(nn.Module):
         coarse_len: int = 750,
         freeze_huygens: bool = True,
         h_mix_alpha: float = 0.25,
+        forward_style: str = "markov",  # markov | sde
     ):
         super().__init__()
+        if forward_style not in {"markov", "sde"}:
+            raise ValueError("forward_style must be markov|sde")
         self.timesteps = int(timesteps)
         self.sigma_min = float(sigma_min)
         self.sigma_max = float(sigma_max)
         self.coarse_len = int(coarse_len)
         self.duration_sec = float(duration_sec)
         self.h_mix_alpha = float(h_mix_alpha)
+        self.forward_style = str(forward_style)
         self.blocks = nn.ModuleList(
             [
                 HuygensWaveBlock(
@@ -155,7 +160,11 @@ class HuygensDegradation(nn.Module):
         generator: Optional[torch.Generator] = None,
         apply_huygens: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Markov residual-H (optional) + light field noise."""
+        """Discrete physical degradation (markov residual or SDE EM)."""
+        if self.forward_style == "sde":
+            return self.forward_degrade_sde(
+                h0_real, h0_imag, t_steps, rho=rho, generator=generator, apply_huygens=apply_huygens
+            )
         h_r, h_i = h0_real, h0_imag
         max_t = int(t_steps.max().item())
         for k in range(1, max_t + 1):
@@ -169,6 +178,41 @@ class HuygensDegradation(nn.Module):
             eps_i = torch.randn(h_i.shape, device=h_i.device, dtype=h_i.dtype, generator=generator)
             h_r = h_r + active * sig * eps_r
             h_i = h_i + active * sig * eps_i
+        return h_r, h_i, self.sigma(t_steps).view(-1, 1, 1)
+
+    def forward_degrade_sde(
+        self,
+        h0_real: torch.Tensor,
+        h0_imag: torch.Tensor,
+        t_steps: torch.Tensor,
+        rho: Optional[torch.Tensor] = None,
+        generator: Optional[torch.Generator] = None,
+        apply_huygens: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Euler–Maruyama of dh = α(H(h)-h) dt + σ(t) dW.
+
+        Time is normalized to [0,1] with Δt = 1/T. Noise uses √Δt scaling.
+        """
+        h_r, h_i = h0_real, h0_imag
+        T = max(int(self.timesteps), 1)
+        dt = 1.0 / float(T)
+        sqrt_dt = dt ** 0.5
+        max_t = int(t_steps.max().item())
+        a = float(self.h_mix_alpha) if apply_huygens else 0.0
+        for k in range(1, max_t + 1):
+            active = (t_steps >= k).float().view(-1, 1, 1)
+            if a > 0.0:
+                h_p_r, h_p_i = self.propagate_once(h_r, h_i, rho)
+                drift_r = a * (h_p_r - h_r)
+                drift_i = a * (h_p_i - h_i)
+            else:
+                drift_r = torch.zeros_like(h_r)
+                drift_i = torch.zeros_like(h_i)
+            sig = self.sigma(torch.full((h_r.size(0),), k, device=h_r.device, dtype=torch.long)).view(-1, 1, 1)
+            eps_r = torch.randn(h_r.shape, device=h_r.device, dtype=h_r.dtype, generator=generator)
+            eps_i = torch.randn(h_i.shape, device=h_i.device, dtype=h_i.dtype, generator=generator)
+            h_r = h_r + active * (drift_r * dt + sig * sqrt_dt * eps_r)
+            h_i = h_i + active * (drift_i * dt + sig * sqrt_dt * eps_i)
         return h_r, h_i, self.sigma(t_steps).view(-1, 1, 1)
 
 
@@ -237,6 +281,7 @@ class HuygensDegradationDiffusion(nn.Module):
         mode: str = "huygens",  # huygens | gaussian
         h_mix_alpha: float = 0.25,
         physics_prob: float = 0.5,
+        forward_style: str = "markov",  # markov | sde
         **deg_kw,
     ):
         super().__init__()
@@ -245,6 +290,7 @@ class HuygensDegradationDiffusion(nn.Module):
         self.mode = mode
         self.timesteps = timesteps
         self.physics_prob = float(physics_prob)
+        self.forward_style = str(forward_style)
         self.encode = WaveformToField(fine_len, coarse_len, dim=dim)
         deg_args = {
             "sigma_min": 0.005,
@@ -264,6 +310,7 @@ class HuygensDegradationDiffusion(nn.Module):
             coarse_len=coarse_len,
             freeze_huygens=freeze_huygens,
             h_mix_alpha=h_mix_alpha if mode == "huygens" else 0.0,
+            forward_style=forward_style,
             **deg_args,
         )
         self.reverse = ReverseDenoiser(dim=dim, fine_len=fine_len, hidden=max(128, dim))
@@ -279,13 +326,17 @@ class HuygensDegradationDiffusion(nn.Module):
         apply_huygens: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h0_r, h0_i = self.encode(x_obs)
+        use_h = False if self.mode == "gaussian" else (True if apply_huygens is None else bool(apply_huygens))
         if self.mode == "gaussian" or apply_huygens is False:
-            u = t_steps.float() / float(max(self.timesteps, 1))
+            # Match SDE noise scaling when forward_style=sde (no drift).
+            T = max(int(self.timesteps), 1)
+            dt = 1.0 / float(T)
+            noise_scale = (dt ** 0.5) if self.forward_style == "sde" else 1.0
+            u = t_steps.float() / float(T)
             sig = (self.degrade.sigma_min + (self.degrade.sigma_max - self.degrade.sigma_min) * u).view(-1, 1, 1)
-            h_r = h0_r + sig * torch.randn_like(h0_r)
-            h_i = h0_i + sig * torch.randn_like(h0_i)
+            h_r = h0_r + noise_scale * sig * torch.randn_like(h0_r)
+            h_i = h0_i + noise_scale * sig * torch.randn_like(h0_i)
             return h_r, h_i, h0_r, h0_i
-        use_h = True if apply_huygens is None else bool(apply_huygens)
         h_r, h_i, _ = self.degrade.forward_degrade(h0_r, h0_i, t_steps, apply_huygens=use_h)
         return h_r, h_i, h0_r, h0_i
 
@@ -332,10 +383,12 @@ class HuygensDegradationDiffusion(nn.Module):
         if t_steps is None:
             t_steps = torch.full((b,), max(1, self.timesteps // 2), device=device, dtype=torch.long)
         h_r, h_i = self.encode(x_obs)
-        u = t_steps.float() / float(max(self.timesteps, 1))
+        T = max(int(self.timesteps), 1)
+        u = t_steps.float() / float(T)
         sig = (self.degrade.sigma_min + (self.degrade.sigma_max - self.degrade.sigma_min) * u).view(-1, 1, 1)
-        h_r = h_r + 0.25 * sig * torch.randn_like(h_r)
-        h_i = h_i + 0.25 * sig * torch.randn_like(h_i)
+        noise_scale = (1.0 / float(T)) ** 0.5 if self.forward_style == "sde" else 1.0
+        h_r = h_r + 0.25 * noise_scale * sig * torch.randn_like(h_r)
+        h_i = h_i + 0.25 * noise_scale * sig * torch.randn_like(h_i)
         return self.reverse(h_r, h_i, t_steps)
 
     def reconstruction_loss(

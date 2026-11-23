@@ -62,9 +62,10 @@ def parse_args():
     p.add_argument(
         "--train-mix",
         type=float,
-        default=0.35,
+        default=1.0,
         help="Soft paste weight on reverse output; loss uses mix*hat+(1-mix)*y ≈ s",
     )
+    p.add_argument("--forward-style", choices=["markov", "sde"], default="markov")
     return p.parse_args()
 
 
@@ -150,6 +151,7 @@ def main():
         n_huygens_blocks=1,
         h_mix_alpha=args.h_mix_alpha if args.mode == "huygens" else 0.0,
         physics_prob=args.physics_prob if args.mode == "huygens" else 0.0,
+        forward_style=args.forward_style,
         duration_sec=duration_sec,
         local_window_sec=min(2.0, duration_sec),
         wave_speed=6.25,
@@ -163,8 +165,9 @@ def main():
     n_all = sum(p.numel() for p in model.parameters())
     n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
-        f"[local-hdd] mode={args.mode} win={fine_len} ({duration_sec:.1f}s) dim={args.dim} "
-        f"α={args.h_mix_alpha} train_mix={args.train_mix} trainable={n_tr:,}/{n_all:,} device={device}",
+        f"[local-hdd] mode={args.mode} fwd={args.forward_style} win={fine_len} ({duration_sec:.1f}s) "
+        f"dim={args.dim} α={args.h_mix_alpha} train_mix={args.train_mix} "
+        f"trainable={n_tr:,}/{n_all:,} device={device}",
         flush=True,
     )
 
@@ -238,7 +241,7 @@ def main():
             "args": {**vars(args), "fine_len": fine_len, "coarse_len": coarse_len, "duration_sec": duration_sec},
             "val": val,
             "history": history,
-            "objective": "local_p_window_soft_paste",
+            "objective": f"local_p_window_{args.forward_style}",
             "c2f_huygens": c2f_info,
         }
         torch.save(ckpt, args.output_dir / "last.pt")
@@ -248,8 +251,9 @@ def main():
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2))
 
     summary = {
-        "objective": "local_p_window_soft_paste",
+        "objective": f"local_p_window_{args.forward_style}",
         "mode": args.mode,
+        "forward_style": args.forward_style,
         "train_mix": args.train_mix,
         "fine_len": fine_len,
         "best": best,
