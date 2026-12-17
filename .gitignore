@@ -24,3 +24,10 @@ venv/
 # 日志与临时文件
 *.log
 nohup.out
+
+# 运行结果、日志与本地数据（只保留在本机）
+/results/
+/logs/
+/data/
+/third_party/
+studies/hdd/results/

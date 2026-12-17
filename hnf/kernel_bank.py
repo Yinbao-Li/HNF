@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Differentiable Kernel Bank — evolving Huygens meta-kernel dictionary.
 
-See ``docs/DESIGN_DIFFERENTIABLE_KERNEL_BANK.md``.
+See ``docs/general/DESIGN_DIFFERENTIABLE_KERNEL_BANK.md``.
 
 Phase-0 (this module): soft assignment, diversity / entropy losses, EMA pairwise
 distance, soft merge gates, three-phase schedule hooks, top-M sparsified forward
